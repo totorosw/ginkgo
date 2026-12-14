@@ -119,11 +119,12 @@ ParIc<ValueType, IndexType>::ParIc(const Factory* factory,
         false));
 
     // build COO representation of lower factor
-    array<IndexType> l_row_idxs{exec, l_nnz};
     // copy values from l_factor, which are the lower triangular values of A
     auto l_vals_view = make_array_view(exec, l_nnz, l_factor->get_values());
     auto a_vals = array<ValueType>{exec, l_vals_view};
     auto a_row_idxs = array<IndexType>{exec, l_nnz};
+    exec->run(par_ic_factorization::make_convert_ptrs_to_idxs(
+        l_factor->get_const_row_ptrs(), number_rows, a_row_idxs.get_data()));
     auto a_col_idxs = make_array_view(exec, l_nnz, l_factor->get_col_idxs());
     auto a_lower_coo =
         CooMatrix::create(exec, matrix_size, std::move(a_vals),
