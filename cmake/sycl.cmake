@@ -1,5 +1,5 @@
 # IntelSYCL for dpcpp and icpx if the config exists and cmake reaches the requirement
-if(CMAKE_CXX_COMPILER MATCHES "dpcpp|icpx")
+if(CMAKE_CXX_COMPILER MATCHES "dpcpp|icpx|icx")
     if(NOT CMAKE_HOST_WIN32 OR CMAKE_VERSION VERSION_GREATER_EQUAL 3.25)
         find_package(IntelSYCL QUIET)
     endif()

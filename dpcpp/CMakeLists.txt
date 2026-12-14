@@ -1,5 +1,19 @@
 find_package(MKL CONFIG REQUIRED HINTS "$ENV{MKLROOT}" "$ENV{MKL_ROOT}")
+if(WIN32 AND MSVC)
+    set(_gko_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -fsycl /arch:AVX2")
+endif()
 find_package(oneDPL REQUIRED HINTS "$ENV{DPL_ROOT}" "$ENV{DPLROOT}")
+if(WIN32 AND MSVC)
+    set(CMAKE_REQUIRED_FLAGS "${_gko_saved_req_flags}")
+endif()
+if(WIN32 AND TARGET oneDPL)
+    get_target_property(_dpl_defs oneDPL INTERFACE_COMPILE_DEFINITIONS)
+    if(_dpl_defs)
+        list(TRANSFORM _dpl_defs REPLACE "^ONEDPL_USE_DPCPP_BACKEND=0$" "ONEDPL_USE_DPCPP_BACKEND=1")
+        set_target_properties(oneDPL PROPERTIES INTERFACE_COMPILE_DEFINITIONS "${_dpl_defs}")
+    endif()
+endif()
 # use the parameter from cmake
 set(GINKGO_MKL_ROOT "${MKL_DIR}" PARENT_SCOPE)
 set(GINKGO_DPL_ROOT "${oneDPL_DIR}" PARENT_SCOPE)
@@ -145,6 +159,9 @@ target_compile_options(ginkgo_dpcpp PRIVATE "${GINKGO_DPCPP_FLAGS}")
 # If we would like to use SOURCES, please use the new files copied from GKO_UNIFIED_COMMON_SOURCES.
 # Otherwise, the source's properties will be changed by add_sycl_to_target
 gko_add_sycl_to_target(TARGET ginkgo_dpcpp)
+if(WIN32 AND MSVC)
+    target_compile_options(ginkgo_dpcpp PRIVATE /arch:AVX2)
+endif()
 
 ginkgo_add_sycl_device_lib(ginkgo_dpcpp)
 # When building ginkgo as a static library, we need to use dpcpp and per_kernel

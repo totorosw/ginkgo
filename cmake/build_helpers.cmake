@@ -173,16 +173,17 @@ function(
         "${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver.cpp"
         ${DPCPP_VERSION_PROG}
     )
+    set(_dpcpp_ver_exe "${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver${CMAKE_EXECUTABLE_SUFFIX}")
     # we always add -fsycl
     execute_process(
         COMMAND
             ${DPCPP_COMPILER} -fsycl
             ${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver.cpp -o
-            ${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver
+            ${_dpcpp_ver_exe}
         ERROR_VARIABLE DPCPP_EXTRACT_VER_ERROR
     )
     execute_process(
-        COMMAND ${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver
+        COMMAND ${_dpcpp_ver_exe}
         OUTPUT_VARIABLE FOUND_DPCPP_VERSION
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_STRIP_TRAILING_WHITESPACE
@@ -190,7 +191,7 @@ function(
 
     set(${GINKGO_DPCPP_VERSION} "${FOUND_DPCPP_VERSION}" PARENT_SCOPE)
     file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver.cpp)
-    file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/extract_dpcpp_ver)
+    file(REMOVE ${_dpcpp_ver_exe})
 endfunction()
 
 # Add `-fsycl-device-lib=all` before icpx 2026 (before GINKGO_DPCPP_MAJOR_VERSION 9).
