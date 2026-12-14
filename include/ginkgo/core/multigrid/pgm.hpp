@@ -131,6 +131,35 @@ public:
          * incorrect.
          */
         bool GKO_FACTORY_PARAMETER_SCALAR(skip_sorting, false);
+
+        /**
+         * Nodal block size for coupled vector-PDE aggregation (e.g. 3 for 3D
+         * elasticity). When block_size > 1 and the matrix dimension is
+         * divisible by block_size, rows are grouped into nodal blocks before
+         * computing the Frobenius-norm edge strength graph.
+         */
+        unsigned GKO_FACTORY_PARAMETER_SCALAR(block_size, 1u);
+
+        /**
+         * Number of pairwise Pgm matching passes composed per multigrid level
+         * (e.g., 2 creates aggregates of up to size 4, 3 up to size 8).
+         */
+        unsigned GKO_FACTORY_PARAMETER_SCALAR(coarsening_passes, 1u);
+
+        /**
+         * Damped Jacobi prolongation smoothing factor omega for
+         * P = (I - omega D^{-1} A_F) P_0 and R = P^H, A_c = R A P.
+         * 0.0 disables smoothing (piecewise-constant unsmoothed aggregation).
+         * Negative value automatically estimates omega ~= 4 / (3 * 1.05 * rho(D^{-1} A)).
+         */
+        double GKO_FACTORY_PARAMETER_SCALAR(smoothing_factor, 0.0);
+
+        /**
+         * Relative strength-of-connection drop tolerance for filtered
+         * prolongation smoothing (entries with |a_ij| < drop_tol * sqrt(|a_ii a_jj|)
+         * are dropped from A_F and same-component entries are lumped into diag).
+         */
+        double GKO_FACTORY_PARAMETER_SCALAR(smoothing_drop_tol, 0.05);
     };
     class reuse_data_type;
     GKO_ENABLE_LIN_OP_FACTORY_WITH_REUSE(Pgm, parameters, Factory,

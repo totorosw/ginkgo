@@ -4,6 +4,9 @@
 
 #include "core/multigrid/pgm_kernels.hpp"
 
+#include <limits>
+#include <type_traits>
+
 #include <ginkgo/core/base/math.hpp>
 
 #include "common/unified/base/kernel_launch.hpp"
@@ -288,6 +291,354 @@ void assign_to_exist_agg(
 
 GKO_INSTANTIATE_FOR_EACH_NON_COMPLEX_VALUE_AND_INDEX_TYPE(
     GKO_DECLARE_PGM_ASSIGN_TO_EXIST_AGG);
+
+
+template <typename IndexType>
+void count_block_graph_nnz(std::shared_ptr<const DefaultExecutor> exec,
+                           size_type num_nodes, unsigned block_size,
+                           const IndexType* fine_row_ptrs,
+                           const IndexType* fine_col_idxs,
+                           IndexType* node_row_ptrs)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto node, auto bs, auto fine_row_ptrs,
+                      auto fine_col_idxs, auto node_row_ptrs) {
+            constexpr unsigned max_bs = 8;
+            IndexType pos[max_bs];
+            IndexType end[max_bs];
+            const auto base_row = static_cast<size_type>(node) * bs;
+            for (unsigned r = 0; r < bs; ++r) {
+                pos[r] = fine_row_ptrs[base_row + r];
+                end[r] = fine_row_ptrs[base_row + r + 1];
+            }
+            const auto bs_idx = static_cast<IndexType>(bs);
+            IndexType count = 0;
+            while (true) {
+                IndexType min_bcol = std::numeric_limits<IndexType>::max();
+                bool any = false;
+                for (unsigned r = 0; r < bs; ++r) {
+                    if (pos[r] < end[r]) {
+                        const IndexType bcol = fine_col_idxs[pos[r]] / bs_idx;
+                        if (!any || bcol < min_bcol) {
+                            min_bcol = bcol;
+                            any = true;
+                        }
+                    }
+                }
+                if (!any) {
+                    break;
+                }
+                ++count;
+                for (unsigned r = 0; r < bs; ++r) {
+                    while (pos[r] < end[r] &&
+                           fine_col_idxs[pos[r]] / bs_idx == min_bcol) {
+                        ++pos[r];
+                    }
+                }
+            }
+            node_row_ptrs[node] = count;
+        },
+        num_nodes, block_size, fine_row_ptrs, fine_col_idxs, node_row_ptrs);
+}
+
+GKO_INSTANTIATE_FOR_EACH_INDEX_TYPE(
+    GKO_DECLARE_PGM_COUNT_BLOCK_GRAPH_NNZ_KERNEL);
+
+
+template <typename ValueType, typename IndexType>
+void fill_block_graph(
+    std::shared_ptr<const DefaultExecutor> exec, size_type num_nodes,
+    unsigned block_size,
+    matrix::view::csr<const ValueType, const IndexType> fine_csr,
+    const IndexType* node_row_ptrs, IndexType* node_col_idxs,
+    remove_complex<ValueType>* node_vals)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto node, auto bs, auto fine_row_ptrs,
+                      auto fine_col_idxs, auto fine_vals, auto node_row_ptrs,
+                      auto node_col_idxs, auto node_vals) {
+            using real_t = remove_complex<ValueType>;
+            using acc_t =
+                std::conditional_t<std::is_same_v<real_t, double>, double, float>;
+            using dev_real_t = device_type<real_t>;
+            constexpr unsigned max_bs = 8;
+            IndexType pos[max_bs];
+            IndexType end[max_bs];
+            const auto base_row = static_cast<size_type>(node) * bs;
+            for (unsigned r = 0; r < bs; ++r) {
+                pos[r] = fine_row_ptrs[base_row + r];
+                end[r] = fine_row_ptrs[base_row + r + 1];
+            }
+            const auto bs_idx = static_cast<IndexType>(bs);
+            IndexType out = node_row_ptrs[node];
+            while (true) {
+                IndexType min_bcol = std::numeric_limits<IndexType>::max();
+                bool any = false;
+                for (unsigned r = 0; r < bs; ++r) {
+                    if (pos[r] < end[r]) {
+                        const IndexType bcol = fine_col_idxs[pos[r]] / bs_idx;
+                        if (!any || bcol < min_bcol) {
+                            min_bcol = bcol;
+                            any = true;
+                        }
+                    }
+                }
+                if (!any) {
+                    break;
+                }
+                acc_t sum_sq = 0;
+                for (unsigned r = 0; r < bs; ++r) {
+                    while (pos[r] < end[r] &&
+                           fine_col_idxs[pos[r]] / bs_idx == min_bcol) {
+                        const auto v_abs = static_cast<acc_t>(abs(fine_vals[pos[r]]));
+                        sum_sq += v_abs * v_abs;
+                        ++pos[r];
+                    }
+                }
+                node_col_idxs[out] = min_bcol;
+                node_vals[out] = static_cast<dev_real_t>(sqrt(sum_sq));
+                ++out;
+            }
+        },
+        num_nodes, block_size, fine_csr.row_ptrs, fine_csr.col_idxs,
+        fine_csr.values, node_row_ptrs, node_col_idxs, node_vals);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_AND_INDEX_TYPE(
+    GKO_DECLARE_PGM_FILL_BLOCK_GRAPH_KERNEL);
+
+
+template <typename IndexType>
+void lift_block_agg(std::shared_ptr<const DefaultExecutor> exec,
+                    size_type num_nodes, unsigned block_size,
+                    const IndexType* node_agg, IndexType* scalar_agg)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto node, auto bs, auto node_agg, auto scalar_agg) {
+            const IndexType coarse_node = node_agg[node];
+            const IndexType bs_idx = static_cast<IndexType>(bs);
+            const IndexType fine_base = static_cast<IndexType>(node) * bs_idx;
+            const IndexType coarse_base = coarse_node * bs_idx;
+            for (unsigned c = 0; c < bs; ++c) {
+                scalar_agg[fine_base + static_cast<IndexType>(c)] =
+                    coarse_base + static_cast<IndexType>(c);
+            }
+        },
+        num_nodes, block_size, node_agg, scalar_agg);
+}
+
+GKO_INSTANTIATE_FOR_EACH_INDEX_TYPE(GKO_DECLARE_PGM_LIFT_BLOCK_AGG_KERNEL);
+
+
+template <typename ValueType, typename IndexType>
+void build_tentative_prolongation(std::shared_ptr<const DefaultExecutor> exec,
+                                  size_type num_rows, const IndexType* agg,
+                                  IndexType* row_ptrs, IndexType* col_idxs,
+                                  ValueType* vals)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto idx, auto num_rows, auto agg, auto row_ptrs,
+                      auto col_idxs, auto vals) {
+            using value_type = device_type<ValueType>;
+            row_ptrs[idx] = static_cast<IndexType>(idx);
+            if (idx < num_rows) {
+                col_idxs[idx] = agg[idx];
+                vals[idx] = one<value_type>();
+            }
+        },
+        num_rows + 1, num_rows, agg, row_ptrs, col_idxs, vals);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_AND_INDEX_TYPE(
+    GKO_DECLARE_PGM_BUILD_TENTATIVE_PROLONGATION_KERNEL);
+
+
+template <typename ValueType, typename IndexType>
+void count_jacobi_smoother_nnz(
+    std::shared_ptr<const DefaultExecutor> exec,
+    remove_complex<ValueType> drop_tol,
+    matrix::view::csr<const ValueType, const IndexType> fine_csr,
+    const ValueType* diag, IndexType* s_row_ptrs)
+{
+    const auto num_rows = fine_csr.size[0];
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto row, auto drop_tol_in, auto row_ptrs, auto col_idxs,
+                      auto a_vals, auto diag, auto s_row_ptrs) {
+            using value_type = device_type<ValueType>;
+            using real_t = remove_complex<ValueType>;
+            using acc_t =
+                std::conditional_t<std::is_same_v<real_t, double>, double, float>;
+            const auto start = row_ptrs[row];
+            const auto end = row_ptrs[row + 1];
+            const value_type d = diag[row];
+            const acc_t drop_tol_v = static_cast<acc_t>(drop_tol_in);
+            const acc_t drop_tol_sq = drop_tol_v * drop_tol_v;
+            const acc_t diag_r = static_cast<acc_t>(abs(d));
+            bool has_diag = false;
+            IndexType kept_off = 0;
+            for (auto idx = start; idx < end; ++idx) {
+                const auto col = col_idxs[idx];
+                if (col == static_cast<IndexType>(row)) {
+                    has_diag = true;
+                } else if (d != zero<value_type>()) {
+                    const acc_t av = static_cast<acc_t>(abs(a_vals[idx]));
+                    if (av > acc_t(0) &&
+                        (drop_tol_v <= acc_t(0) ||
+                         av * av >= drop_tol_sq * diag_r *
+                                        static_cast<acc_t>(abs(diag[col])))) {
+                        ++kept_off;
+                    }
+                }
+            }
+            if (d == zero<value_type>() || kept_off == 0) {
+                s_row_ptrs[row] = has_diag ? IndexType{1} : IndexType{0};
+            } else {
+                s_row_ptrs[row] =
+                    (has_diag ? IndexType{1} : IndexType{0}) + kept_off;
+            }
+        },
+        num_rows, drop_tol, fine_csr.row_ptrs, fine_csr.col_idxs,
+        fine_csr.values, diag, s_row_ptrs);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_AND_INDEX_TYPE(
+    GKO_DECLARE_PGM_COUNT_JACOBI_SMOOTHER_NNZ_KERNEL);
+
+
+template <typename ValueType, typename IndexType>
+void fill_jacobi_smoother(
+    std::shared_ptr<const DefaultExecutor> exec, ValueType omega,
+    remove_complex<ValueType> drop_tol, unsigned block_size,
+    matrix::view::csr<const ValueType, const IndexType> fine_csr,
+    const ValueType* diag, const IndexType* s_row_ptrs, IndexType* s_col_idxs,
+    ValueType* s_vals)
+{
+    const auto num_rows = fine_csr.size[0];
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto row, auto omega_val, auto drop_tol_in, auto bs,
+                      auto row_ptrs, auto col_idxs, auto a_vals, auto diag,
+                      auto s_row_ptrs, auto s_col_idxs, auto s_vals) {
+            using value_type = device_type<ValueType>;
+            using real_t = remove_complex<ValueType>;
+            using acc_t =
+                std::conditional_t<std::is_same_v<real_t, double>, double, float>;
+            const auto start = row_ptrs[row];
+            const auto end = row_ptrs[row + 1];
+            const value_type d = diag[row];
+            const acc_t drop_tol_v = static_cast<acc_t>(drop_tol_in);
+            const acc_t drop_tol_sq = drop_tol_v * drop_tol_v;
+            const acc_t diag_r = static_cast<acc_t>(abs(d));
+
+            IndexType kept_off = 0;
+            value_type lumped_drop = zero<value_type>();
+            const auto row_comp =
+                static_cast<IndexType>(row) % static_cast<IndexType>(bs);
+            if (d != zero<value_type>()) {
+                for (auto idx = start; idx < end; ++idx) {
+                    const auto col = col_idxs[idx];
+                    if (col == static_cast<IndexType>(row)) {
+                        continue;
+                    }
+                    const acc_t av = static_cast<acc_t>(abs(a_vals[idx]));
+                    if (av <= acc_t(0)) {
+                        continue;
+                    }
+                    const bool keep =
+                        drop_tol_v <= acc_t(0) ||
+                        av * av >= drop_tol_sq * diag_r *
+                                       static_cast<acc_t>(abs(diag[col]));
+                    if (keep) {
+                        ++kept_off;
+                    } else if (col % static_cast<IndexType>(bs) == row_comp) {
+                        lumped_drop += a_vals[idx];
+                    }
+                }
+            }
+
+            IndexType out = s_row_ptrs[row];
+            if (d == zero<value_type>() || kept_off == 0) {
+                for (auto idx = start; idx < end; ++idx) {
+                    if (col_idxs[idx] == static_cast<IndexType>(row)) {
+                        s_col_idxs[out] = col_idxs[idx];
+                        s_vals[out] = one<value_type>();
+                        ++out;
+                        break;
+                    }
+                }
+                return;
+            }
+
+            value_type eff_diag = d + lumped_drop;
+            if (static_cast<acc_t>(abs(eff_diag)) < acc_t(0.5) * diag_r) {
+                eff_diag = d;
+            }
+            const value_type scale = omega_val / eff_diag;
+            for (auto idx = start; idx < end; ++idx) {
+                const auto col = col_idxs[idx];
+                if (col == static_cast<IndexType>(row)) {
+                    s_col_idxs[out] = col;
+                    s_vals[out] = one<value_type>() - omega_val;
+                    ++out;
+                } else {
+                    const acc_t av = static_cast<acc_t>(abs(a_vals[idx]));
+                    if (av > acc_t(0) &&
+                        (drop_tol_v <= acc_t(0) ||
+                         av * av >= drop_tol_sq * diag_r *
+                                        static_cast<acc_t>(abs(diag[col])))) {
+                        s_col_idxs[out] = col;
+                        s_vals[out] = -(scale * a_vals[idx]);
+                        ++out;
+                    }
+                }
+            }
+        },
+        num_rows, omega, drop_tol, block_size, fine_csr.row_ptrs,
+        fine_csr.col_idxs, fine_csr.values, diag, s_row_ptrs, s_col_idxs,
+        s_vals);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_AND_INDEX_TYPE(
+    GKO_DECLARE_PGM_FILL_JACOBI_SMOOTHER_KERNEL);
+
+
+template <typename ValueType>
+void fill_power_init(std::shared_ptr<const DefaultExecutor> exec,
+                     size_type num_rows, ValueType* vals)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto idx, auto vals) {
+            using value_type = device_type<ValueType>;
+            vals[idx] = ((idx & 1) == 0) ? one<value_type>() : -one<value_type>();
+        },
+        num_rows, vals);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_TYPE(GKO_DECLARE_PGM_FILL_POWER_INIT_KERNEL);
+
+
+template <typename ValueType>
+void inv_diag_scale(std::shared_ptr<const DefaultExecutor> exec,
+                    size_type num_rows, const ValueType* diag, ValueType* vals)
+{
+    run_kernel(
+        exec,
+        [] GKO_KERNEL(auto idx, auto diag, auto vals) {
+            using value_type = device_type<ValueType>;
+            const value_type d = diag[idx];
+            vals[idx] = (d != zero<value_type>()) ? (vals[idx] / d)
+                                                  : zero<value_type>();
+        },
+        num_rows, diag, vals);
+}
+
+GKO_INSTANTIATE_FOR_EACH_VALUE_TYPE(GKO_DECLARE_PGM_INV_DIAG_SCALE_KERNEL);
 
 
 }  // namespace pgm

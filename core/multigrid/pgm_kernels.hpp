@@ -85,29 +85,97 @@ namespace pgm {
         matrix::view::coo<ValueType, IndexType> coarse_coo,              \
         IndexType* mapping_rows)
 
-#define GKO_DECLARE_ALL_AS_TEMPLATES                                   \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_MATCH_EDGE_KERNEL(IndexType);                      \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_COUNT_UNAGG_KERNEL(IndexType);                     \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_RENUMBER_KERNEL(IndexType);                        \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_SORT_AGG_KERNEL(IndexType);                        \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_MAP_ROW_KERNEL(IndexType);                         \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_MAP_COL_KERNEL(IndexType);                         \
-    template <typename IndexType>                                      \
-    GKO_DECLARE_PGM_COUNT_UNREPEATED_NNZ_KERNEL(IndexType);            \
-    template <typename ValueType, typename IndexType>                  \
-    GKO_DECLARE_PGM_FIND_STRONGEST_NEIGHBOR(ValueType, IndexType);     \
-    template <typename ValueType, typename IndexType>                  \
-    GKO_DECLARE_PGM_ASSIGN_TO_EXIST_AGG(ValueType, IndexType);         \
-    template <typename ValueType, typename IndexType>                  \
-    GKO_DECLARE_PGM_SORT_ROW_MAJOR_WITH_MAPPING(ValueType, IndexType); \
-    template <typename ValueType, typename IndexType>                  \
-    GKO_DECLARE_PGM_COMPUTE_COARSE_COO(ValueType, IndexType)
+#define GKO_DECLARE_PGM_COUNT_BLOCK_GRAPH_NNZ_KERNEL(IndexType)           \
+    void count_block_graph_nnz(                                           \
+        std::shared_ptr<const DefaultExecutor> exec, size_type num_nodes, \
+        unsigned block_size, const IndexType* fine_row_ptrs,              \
+        const IndexType* fine_col_idxs, IndexType* node_row_ptrs)
+
+#define GKO_DECLARE_PGM_FILL_BLOCK_GRAPH_KERNEL(ValueType, IndexType)      \
+    void fill_block_graph(                                                 \
+        std::shared_ptr<const DefaultExecutor> exec, size_type num_nodes,  \
+        unsigned block_size,                                               \
+        matrix::view::csr<const ValueType, const IndexType> fine_csr,      \
+        const IndexType* node_row_ptrs, IndexType* node_col_idxs,          \
+        remove_complex<ValueType>* node_vals)
+
+#define GKO_DECLARE_PGM_LIFT_BLOCK_AGG_KERNEL(IndexType)                   \
+    void lift_block_agg(std::shared_ptr<const DefaultExecutor> exec,       \
+                        size_type num_nodes, unsigned block_size,          \
+                        const IndexType* node_agg, IndexType* scalar_agg)
+
+#define GKO_DECLARE_PGM_BUILD_TENTATIVE_PROLONGATION_KERNEL(ValueType,       \
+                                                            IndexType)       \
+    void build_tentative_prolongation(                                       \
+        std::shared_ptr<const DefaultExecutor> exec, size_type num_rows,     \
+        const IndexType* agg, IndexType* row_ptrs, IndexType* col_idxs,      \
+        ValueType* vals)
+
+#define GKO_DECLARE_PGM_COUNT_JACOBI_SMOOTHER_NNZ_KERNEL(ValueType,           \
+                                                         IndexType)           \
+    void count_jacobi_smoother_nnz(                                           \
+        std::shared_ptr<const DefaultExecutor> exec,                          \
+        remove_complex<ValueType> drop_tol,                                   \
+        matrix::view::csr<const ValueType, const IndexType> fine_csr,         \
+        const ValueType* diag, IndexType* s_row_ptrs)
+
+#define GKO_DECLARE_PGM_FILL_JACOBI_SMOOTHER_KERNEL(ValueType, IndexType) \
+    void fill_jacobi_smoother(                                            \
+        std::shared_ptr<const DefaultExecutor> exec, ValueType omega,     \
+        remove_complex<ValueType> drop_tol, unsigned block_size,          \
+        matrix::view::csr<const ValueType, const IndexType> fine_csr,     \
+        const ValueType* diag, const IndexType* s_row_ptrs,               \
+        IndexType* s_col_idxs, ValueType* s_vals)
+
+#define GKO_DECLARE_PGM_FILL_POWER_INIT_KERNEL(ValueType) \
+    void fill_power_init(std::shared_ptr<const DefaultExecutor> exec, \
+                         size_type num_rows, ValueType* vals)
+
+#define GKO_DECLARE_PGM_INV_DIAG_SCALE_KERNEL(ValueType) \
+    void inv_diag_scale(std::shared_ptr<const DefaultExecutor> exec, \
+                        size_type num_rows, const ValueType* diag, \
+                        ValueType* vals)
+
+#define GKO_DECLARE_ALL_AS_TEMPLATES                                         \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_MATCH_EDGE_KERNEL(IndexType);                            \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_COUNT_UNAGG_KERNEL(IndexType);                           \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_RENUMBER_KERNEL(IndexType);                              \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_SORT_AGG_KERNEL(IndexType);                              \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_MAP_ROW_KERNEL(IndexType);                               \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_MAP_COL_KERNEL(IndexType);                               \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_COUNT_UNREPEATED_NNZ_KERNEL(IndexType);                  \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_FIND_STRONGEST_NEIGHBOR(ValueType, IndexType);           \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_ASSIGN_TO_EXIST_AGG(ValueType, IndexType);               \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_SORT_ROW_MAJOR_WITH_MAPPING(ValueType, IndexType);       \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_COMPUTE_COARSE_COO(ValueType, IndexType);                \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_COUNT_BLOCK_GRAPH_NNZ_KERNEL(IndexType);                 \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_FILL_BLOCK_GRAPH_KERNEL(ValueType, IndexType);           \
+    template <typename IndexType>                                            \
+    GKO_DECLARE_PGM_LIFT_BLOCK_AGG_KERNEL(IndexType);                        \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_BUILD_TENTATIVE_PROLONGATION_KERNEL(ValueType,           \
+                                                        IndexType);          \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_COUNT_JACOBI_SMOOTHER_NNZ_KERNEL(ValueType, IndexType);  \
+    template <typename ValueType, typename IndexType>                        \
+    GKO_DECLARE_PGM_FILL_JACOBI_SMOOTHER_KERNEL(ValueType, IndexType);       \
+    template <typename ValueType>                                            \
+    GKO_DECLARE_PGM_FILL_POWER_INIT_KERNEL(ValueType);                       \
+    template <typename ValueType>                                            \
+    GKO_DECLARE_PGM_INV_DIAG_SCALE_KERNEL(ValueType)
 
 
 }  // namespace pgm

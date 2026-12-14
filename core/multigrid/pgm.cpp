@@ -4,6 +4,7 @@
 
 #include "ginkgo/core/multigrid/pgm.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -22,11 +23,13 @@
 #include <ginkgo/core/matrix/coo.hpp>
 #include <ginkgo/core/matrix/csr.hpp>
 #include <ginkgo/core/matrix/dense.hpp>
+#include <ginkgo/core/matrix/diagonal.hpp>
 #include <ginkgo/core/matrix/identity.hpp>
 #include <ginkgo/core/matrix/multivector.hpp>
 #include <ginkgo/core/matrix/row_gatherer.hpp>
 #include <ginkgo/core/matrix/sparsity_csr.hpp>
 
+#include "core/base/array_access.hpp"
 #include "core/base/device_matrix_data_kernels.hpp"
 #include "core/base/dispatch_helper.hpp"
 #include "core/base/iterator_factory.hpp"
@@ -67,6 +70,16 @@ GKO_REGISTER_OPERATION(convert_idxs_to_ptrs, components::convert_idxs_to_ptrs);
 GKO_REGISTER_OPERATION(gather, components::gather);
 GKO_REGISTER_OPERATION(prefix_sum_nonnegative,
                        components::prefix_sum_nonnegative);
+GKO_REGISTER_OPERATION(count_block_graph_nnz, pgm::count_block_graph_nnz);
+GKO_REGISTER_OPERATION(fill_block_graph, pgm::fill_block_graph);
+GKO_REGISTER_OPERATION(lift_block_agg, pgm::lift_block_agg);
+GKO_REGISTER_OPERATION(build_tentative_prolongation,
+                       pgm::build_tentative_prolongation);
+GKO_REGISTER_OPERATION(count_jacobi_smoother_nnz,
+                       pgm::count_jacobi_smoother_nnz);
+GKO_REGISTER_OPERATION(fill_jacobi_smoother, pgm::fill_jacobi_smoother);
+GKO_REGISTER_OPERATION(fill_power_init, pgm::fill_power_init);
+GKO_REGISTER_OPERATION(inv_diag_scale, pgm::inv_diag_scale);
 
 
 }  // anonymous namespace
@@ -304,9 +317,117 @@ Pgm<ValueType, IndexType>::parse(const config::pnode& config,
     if (auto& obj = config_check.get("skip_sorting")) {
         params.with_skip_sorting(config::get_value<bool>(obj));
     }
+    if (auto& obj = config_check.get("block_size")) {
+        params.with_block_size(config::get_value<unsigned>(obj));
+    }
+    if (auto& obj = config_check.get("coarsening_passes")) {
+        params.with_coarsening_passes(config::get_value<unsigned>(obj));
+    }
+    if (auto& obj = config_check.get("smoothing_factor")) {
+        params.with_smoothing_factor(config::get_value<double>(obj));
+    }
+    if (auto& obj = config_check.get("smoothing_drop_tol")) {
+        params.with_smoothing_drop_tol(config::get_value<double>(obj));
+    }
 
     return params;
 }
+
+
+namespace detail {
+
+
+template <typename RealValueType, typename IndexType>
+void run_single_pass_matching(
+    std::shared_ptr<const Executor> exec,
+    const matrix::Csr<RealValueType, IndexType>* weight_mtx,
+    unsigned max_iterations, double max_unassigned_ratio, bool deterministic,
+    array<IndexType>& agg, IndexType* out_num_agg)
+{
+    const auto num_rows = weight_mtx->get_size()[0];
+    agg.resize_and_reset(num_rows);
+    array<IndexType> strongest_neighbor(exec, num_rows);
+    array<IndexType> intermediate_agg(exec, deterministic ? num_rows : 0);
+
+    exec->run(
+        pgm::make_fill_array(agg.get_data(), agg.get_size(), -one<IndexType>()));
+    IndexType num_unagg = static_cast<IndexType>(num_rows);
+    IndexType num_unagg_prev = num_unagg;
+    auto diag = weight_mtx->extract_diagonal();
+    for (unsigned i = 0; i < max_iterations; i++) {
+        exec->run(pgm::make_find_strongest_neighbor(
+            weight_mtx->get_const_device_view(), diag.get(), agg,
+            strongest_neighbor));
+        exec->run(pgm::make_match_edge(strongest_neighbor, agg));
+        exec->run(pgm::make_count_unagg(agg, &num_unagg));
+        if (num_unagg == 0 || num_unagg == num_unagg_prev ||
+            num_unagg < max_unassigned_ratio * num_rows) {
+            break;
+        }
+        num_unagg_prev = num_unagg;
+    }
+    if (num_unagg != 0 && deterministic) {
+        intermediate_agg = agg;
+    }
+    if (num_unagg != 0) {
+        exec->run(pgm::make_assign_to_exist_agg(
+            weight_mtx->get_const_device_view(), diag.get(), agg,
+            intermediate_agg));
+    }
+    exec->run(pgm::make_renumber(agg, out_num_agg));
+}
+
+
+template <typename ValueType, typename IndexType>
+remove_complex<ValueType> estimate_inv_diag_spectral_radius(
+    std::shared_ptr<const Executor> exec,
+    const matrix::Csr<ValueType, IndexType>* local_matrix,
+    const matrix::Diagonal<ValueType>* diag)
+{
+    using vec_t = matrix::MultiVector<ValueType>;
+    using real_t = remove_complex<ValueType>;
+    using norm_t = matrix::MultiVector<real_t>;
+
+    const auto num_rows = local_matrix->get_size()[0];
+    if (num_rows == 0) {
+        return one<real_t>();
+    }
+    auto v = vec_t::create(exec, dim<2>{num_rows, 1});
+    auto w = vec_t::create(exec, dim<2>{num_rows, 1});
+    auto nrm = norm_t::create(exec, dim<2>{1, 1});
+    auto nrm_h = norm_t::create(exec->get_host(), dim<2>{1, 1});
+
+    exec->run(pgm::make_fill_power_init(num_rows, v->get_values()));
+    v->compute_norm2(nrm.get());
+    nrm->convert_to(nrm_h.get());
+    real_t init_norm = nrm_h->at(0, 0);
+    if (init_norm > zero<real_t>()) {
+        auto inv = initialize<vec_t>(
+            {static_cast<ValueType>(one<real_t>() / init_norm)}, exec);
+        v->scale(inv.get());
+    }
+
+    real_t rho = one<real_t>();
+    for (int it = 0; it < 10; ++it) {
+        local_matrix->apply(v.get(), w.get());
+        exec->run(pgm::make_inv_diag_scale(
+            num_rows, diag->get_const_values(), w->get_values()));
+        w->compute_norm2(nrm.get());
+        nrm->convert_to(nrm_h.get());
+        rho = nrm_h->at(0, 0);
+        if (!(rho > zero<real_t>())) {
+            return one<real_t>();
+        }
+        auto inv = initialize<vec_t>(
+            {static_cast<ValueType>(one<real_t>() / rho)}, exec);
+        w->scale(inv.get());
+        std::swap(v, w);
+    }
+    return rho;
+}
+
+
+}  // namespace detail
 
 
 template <typename ValueType, typename IndexType>
@@ -319,61 +440,147 @@ Pgm<ValueType, IndexType>::generate_local(
     using csr_type = matrix::Csr<ValueType, IndexType>;
     using real_type = remove_complex<ValueType>;
     using weight_csr_type = remove_complex<csr_type>;
-    agg_.resize_and_reset(local_matrix->get_size()[0]);
     auto exec = this->get_executor();
     const auto num_rows = local_matrix->get_size()[0];
-    array<IndexType> strongest_neighbor(this->get_executor(), num_rows);
-    array<IndexType> intermediate_agg(this->get_executor(),
-                                      parameters_.deterministic * num_rows);
+    const unsigned bs =
+        (parameters_.block_size > 1u && parameters_.block_size <= 8u &&
+         num_rows % parameters_.block_size == 0)
+            ? parameters_.block_size
+            : 1u;
+    const size_type num_nodes = num_rows / bs;
+    auto half_scalar = initialize<matrix::MultiVector<real_type>>(
+        {static_cast<real_type>(0.5)}, exec);
 
-    // Initial agg = -1
-    exec->run(pgm::make_fill_array(agg_.get_data(), agg_.get_size(),
-                                   -one<IndexType>()));
-    IndexType num_unagg = num_rows;
-    IndexType num_unagg_prev = num_rows;
-    // TODO: if mtx is a hermitian matrix, weight_mtx = abs(mtx)
-    // compute weight_mtx = (abs(mtx) + abs(mtx'))/2;
-    auto abs_mtx = local_matrix->compute_absolute();
-    // abs_mtx is already real valuetype, so transpose is enough
-    auto half_scalar = initialize<matrix::MultiVector<real_type>>({0.5}, exec);
-    // W = (abs_mtx + transpose(abs_mtx))/2
-    auto weight_mtx = abs_mtx->scale_add(
-        half_scalar, half_scalar, as<weight_csr_type>(abs_mtx->transpose()));
-    // Extract the diagonal value of matrix
-    auto diag = weight_mtx->extract_diagonal();
-    for (int i = 0; i < parameters_.max_iterations; i++) {
-        // Find the strongest neighbor of each row
-        exec->run(pgm::make_find_strongest_neighbor(
-            weight_mtx->get_const_device_view(), diag.get(), agg_,
-            strongest_neighbor));
-        // Match edges
-        exec->run(pgm::make_match_edge(strongest_neighbor, agg_));
-        // Get the num_unagg
-        exec->run(pgm::make_count_unagg(agg_, &num_unagg));
-        // no new match, all match, or the ratio of num_unagg/num is lower
-        // than parameter.max_unassigned_ratio
-        if (num_unagg == 0 || num_unagg == num_unagg_prev ||
-            num_unagg < parameters_.max_unassigned_ratio * num_rows) {
+    std::shared_ptr<const weight_csr_type> cur_weight;
+    if (bs > 1u) {
+        array<IndexType> node_row_ptrs(exec, num_nodes + 1);
+        exec->run(pgm::make_count_block_graph_nnz(
+            num_nodes, bs, local_matrix->get_const_row_ptrs(),
+            local_matrix->get_const_col_idxs(), node_row_ptrs.get_data()));
+        exec->run(pgm::make_prefix_sum_nonnegative(node_row_ptrs.get_data(),
+                                                   num_nodes + 1));
+        const auto node_nnz =
+            static_cast<size_type>(get_element(node_row_ptrs, num_nodes));
+        array<IndexType> node_col_idxs(exec, node_nnz);
+        array<real_type> node_vals(exec, node_nnz);
+        exec->run(pgm::make_fill_block_graph(
+            num_nodes, bs, local_matrix->get_const_device_view(),
+            node_row_ptrs.get_const_data(), node_col_idxs.get_data(),
+            node_vals.get_data()));
+        auto block_csr = share(weight_csr_type::create(
+            exec, dim<2>{num_nodes, num_nodes}, std::move(node_vals),
+            std::move(node_col_idxs), std::move(node_row_ptrs)));
+        cur_weight = share(block_csr->scale_add(
+            half_scalar, half_scalar,
+            as<weight_csr_type>(block_csr->transpose())));
+    } else {
+        auto abs_mtx = local_matrix->compute_absolute();
+        cur_weight = share(abs_mtx->scale_add(
+            half_scalar, half_scalar,
+            as<weight_csr_type>(abs_mtx->transpose())));
+    }
+
+    array<IndexType> node_agg(exec, num_nodes);
+    IndexType cur_num_agg = 0;
+    detail::run_single_pass_matching(
+        exec, cur_weight.get(), parameters_.max_iterations,
+        parameters_.max_unassigned_ratio, parameters_.deterministic, node_agg,
+        &cur_num_agg);
+
+    const unsigned passes = std::max(1u, parameters_.coarsening_passes);
+    array<IndexType> pass_agg = node_agg;
+    for (unsigned p = 1; p < passes; ++p) {
+        if (cur_num_agg <= 2 ||
+            static_cast<size_type>(cur_num_agg) >= cur_weight->get_size()[0]) {
             break;
         }
-        num_unagg_prev = num_unagg;
+        auto [contracted, unused_map] = generate_coarse(
+            exec, cur_weight.get(), cur_num_agg, pass_agg, false);
+        (void)unused_map;
+        cur_weight = contracted;
+        IndexType next_num_agg = 0;
+        detail::run_single_pass_matching(
+            exec, cur_weight.get(), parameters_.max_iterations,
+            parameters_.max_unassigned_ratio, parameters_.deterministic,
+            pass_agg, &next_num_agg);
+        array<IndexType> composed_agg(exec, num_nodes);
+        exec->run(pgm::make_gather(num_nodes, pass_agg.get_const_data(),
+                                   node_agg.get_const_data(),
+                                   composed_agg.get_data()));
+        node_agg = std::move(composed_agg);
+        cur_num_agg = next_num_agg;
     }
-    // Handle the left unassign points
-    if (num_unagg != 0 && parameters_.deterministic) {
-        // copy the agg to intermediate_agg
-        intermediate_agg = agg_;
-    }
-    if (num_unagg != 0) {
-        // Assign all left points
-        exec->run(
-            pgm::make_assign_to_exist_agg(weight_mtx->get_const_device_view(),
-                                          diag.get(), agg_, intermediate_agg));
-    }
+
     IndexType num_agg = 0;
-    // Renumber the index
-    exec->run(pgm::make_renumber(agg_, &num_agg));
-    gko::dim<2>::dimension_type coarse_dim = num_agg;
-    auto fine_dim = local_matrix->get_size()[0];
+    if (bs > 1u) {
+        agg_.resize_and_reset(num_rows);
+        exec->run(pgm::make_lift_block_agg(
+            num_nodes, bs, node_agg.get_const_data(), agg_.get_data()));
+        num_agg = cur_num_agg * static_cast<IndexType>(bs);
+    } else {
+        agg_ = std::move(node_agg);
+        num_agg = cur_num_agg;
+    }
+
+    const gko::dim<2>::dimension_type coarse_dim = num_agg;
+    const auto fine_dim = num_rows;
+
+    if (parameters_.smoothing_factor != 0.0) {
+        auto diag = local_matrix->extract_diagonal();
+        real_type omega_real;
+        if (parameters_.smoothing_factor > 0.0) {
+            omega_real = static_cast<real_type>(parameters_.smoothing_factor);
+        } else {
+            const real_type rho = detail::estimate_inv_diag_spectral_radius(
+                exec, local_matrix.get(), diag.get());
+            const double rho_d = std::max<double>(static_cast<double>(rho), 1.0);
+            const double est = std::clamp(4.0 / (3.0 * 1.05 * rho_d), 0.1, 0.85);
+            omega_real = static_cast<real_type>(est);
+        }
+        const ValueType omega_val = static_cast<ValueType>(omega_real);
+
+        array<IndexType> p0_row_ptrs(exec, fine_dim + 1);
+        array<IndexType> p0_col_idxs(exec, fine_dim);
+        array<ValueType> p0_vals(exec, fine_dim);
+        exec->run(pgm::make_build_tentative_prolongation(
+            fine_dim, agg_.get_const_data(), p0_row_ptrs.get_data(),
+            p0_col_idxs.get_data(), p0_vals.get_data()));
+        auto P0 = share(csr_type::create(
+            exec, gko::dim<2>{fine_dim, coarse_dim}, std::move(p0_vals),
+            std::move(p0_col_idxs), std::move(p0_row_ptrs)));
+
+        const real_type drop_tol =
+            static_cast<real_type>(std::max(0.0, parameters_.smoothing_drop_tol));
+        array<IndexType> s_row_ptrs(exec, fine_dim + 1);
+        exec->run(pgm::make_count_jacobi_smoother_nnz(
+            drop_tol, local_matrix->get_const_device_view(),
+            diag->get_const_values(), s_row_ptrs.get_data()));
+        exec->run(pgm::make_prefix_sum_nonnegative(s_row_ptrs.get_data(),
+                                                   fine_dim + 1));
+        const auto s_nnz =
+            static_cast<size_type>(get_element(s_row_ptrs, fine_dim));
+        array<IndexType> s_col_idxs(exec, s_nnz);
+        array<ValueType> s_vals(exec, s_nnz);
+        exec->run(pgm::make_fill_jacobi_smoother(
+            omega_val, drop_tol, bs, local_matrix->get_const_device_view(),
+            diag->get_const_values(), s_row_ptrs.get_const_data(),
+            s_col_idxs.get_data(), s_vals.get_data()));
+        auto S = share(csr_type::create(
+            exec, gko::dim<2>{fine_dim, fine_dim}, std::move(s_vals),
+            std::move(s_col_idxs), std::move(s_row_ptrs)));
+
+        auto P = share(as<csr_type>(S->multiply(P0)));
+        auto R = share(as<csr_type>(P->conj_transpose()));
+        auto AP = local_matrix->multiply(P);
+        auto coarse_matrix = share(as<csr_type>(R->multiply(AP)));
+        if (mapping) {
+            *mapping = nullptr;
+        }
+        return std::make_tuple(std::static_pointer_cast<LinOp>(P),
+                               std::static_pointer_cast<LinOp>(coarse_matrix),
+                               std::static_pointer_cast<LinOp>(R));
+    }
+
     // prolong_row_gather is the lightway implementation for prolongation
     auto prolong_row_gather = share(matrix::RowGatherer<IndexType>::create(
         exec, gko::dim<2>{fine_dim, coarse_dim}));
@@ -718,21 +925,31 @@ void Pgm<ValueType, IndexType>::generate_from(const reuse_data_type& reuse_data)
 #endif  // GINKGO_BUILD_MPI
     {
         auto pgm_op = this->convert_local_fine_op(system_matrix_);
-        if (!mapping_matches(reuse_data.mapping_local_.get(), pgm_op.get())) {
-            throw DimensionMismatch(
-                __FILE__, __LINE__, __func__, "input nonzeros",
-                pgm_op->get_num_stored_elements(), 1, "recorded nonzeros",
-                mapping_nnz(reuse_data.mapping_local_.get()), 1,
-                "the new matrix does not have the same number of nonzeros as "
-                "the reuse data was initialized with");
+        if (reuse_data.mapping_local_) {
+            if (!mapping_matches(reuse_data.mapping_local_.get(), pgm_op.get())) {
+                throw DimensionMismatch(
+                    __FILE__, __LINE__, __func__, "input nonzeros",
+                    pgm_op->get_num_stored_elements(), 1, "recorded nonzeros",
+                    mapping_nnz(reuse_data.mapping_local_.get()), 1,
+                    "the new matrix does not have the same number of nonzeros as "
+                    "the reuse data was initialized with");
+            }
+            auto coarse = gko::clone(gko::as<csr_type>(reuse_data.coarse_op_));
+            update_coarse_values(exec, reuse_data.mapping_local_.get(),
+                                 pgm_op.get(), coarse.get());
+            this->set_fine_op(pgm_op);
+            this->set_multigrid_level(reuse_data.prolong_op_,
+                                      share(std::move(coarse)),
+                                      reuse_data.restrict_op_);
+        } else {
+            auto prolong_csr = gko::as<csr_type>(reuse_data.prolong_op_);
+            auto restrict_csr = gko::as<csr_type>(reuse_data.restrict_op_);
+            auto AP = pgm_op->multiply(prolong_csr);
+            auto coarse = share(as<csr_type>(restrict_csr->multiply(AP)));
+            this->set_fine_op(pgm_op);
+            this->set_multigrid_level(reuse_data.prolong_op_, std::move(coarse),
+                                      reuse_data.restrict_op_);
         }
-        auto coarse = gko::clone(gko::as<csr_type>(reuse_data.coarse_op_));
-        update_coarse_values(exec, reuse_data.mapping_local_.get(),
-                             pgm_op.get(), coarse.get());
-        this->set_fine_op(pgm_op);
-        this->set_multigrid_level(reuse_data.prolong_op_,
-                                  share(std::move(coarse)),
-                                  reuse_data.restrict_op_);
     }
     agg_ = reuse_data.agg_;
 }
